@@ -4,6 +4,21 @@ This is the release history for LessonCue. Each release publishes both user and
 developer notes on GitHub; the app shows only the user changes before an
 administrator installs an update.
 
+## v0.46.50 — Fresh troubleshooting reports and resilient YouTube imports
+
+### User changes
+
+- Scheduled troubleshooting emails report runtime and audit failures since the
+  last successful delivery. Manual reports still include retained failure history.
+- Troubleshooting reports identify the installed server version and label stale
+  screen diagnostics so old cache and playback data are easier to recognize.
+- Queued YouTube imports can continue if the fallback-recovery scan fails.
+
+### Developer changes
+
+- Added report time bounds and SQLite coverage for streaming-fallback recovery.
+- Release server/web version 0.46.50. The Android TV/Fire TV build remains 0.46.21.
+
 ## v0.46.49 — TV download recovery and YouTube importer stability
 
 ### User changes

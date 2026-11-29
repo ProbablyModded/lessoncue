@@ -76,9 +76,20 @@ public sealed class YouTubeImportService(
             {
                 if (DateTimeOffset.UtcNow >= nextRecoveryScanAt)
                 {
-                    await RecoverStreamingFallbacksAsync(stoppingToken);
-                    nextRecoveryScanAt = DateTimeOffset.UtcNow.Add(AutomaticRecoveryScanInterval);
+                    try
+                    {
+                        await RecoverStreamingFallbacksAsync(stoppingToken);
+                    }
+                    catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                    {
+                        logger.LogError(ex, "YouTube fallback recovery scan failed");
+                    }
+                    finally
+                    {
+                        nextRecoveryScanAt = DateTimeOffset.UtcNow.Add(AutomaticRecoveryScanInterval);
+                    }
                 }
+                stoppingToken.ThrowIfCancellationRequested();
                 using var scope = scopes.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<LessonCueDb>();
                 var item = await db.MediaAssets.FirstOrDefaultAsync(
@@ -354,7 +365,7 @@ public sealed class YouTubeImportService(
         IEnumerable<MediaAsset> candidates, int limit = 100) =>
         candidates.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id).Take(limit).ToArray();
 
-    private async Task RecoverStreamingFallbacksAsync(CancellationToken ct)
+    internal async Task RecoverStreamingFallbacksAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LessonCueDb>();

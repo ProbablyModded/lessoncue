@@ -25,14 +25,24 @@ public sealed class TroubleshootingReportBuilder(
 
     public async Task<TroubleshootingReport> BuildAsync(
         LessonCueDb db, int requestedLimit = 2_000, bool failuresOnly = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default, DateTimeOffset? errorsSince = null, DateTimeOffset? errorsThrough = null)
     {
+        var now = DateTimeOffset.UtcNow;
         var limit = Math.Clamp(requestedLimit, 1, failuresOnly ? 10_000 : 2_000);
         var diagnosticErrors = new List<string>();
         IReadOnlyList<AuditEvent> audit;
         try
         {
             var auditQuery = db.AuditEvents.AsNoTracking();
+            if (failuresOnly)
+            {
+                auditQuery = auditQuery.Where(item => item.Result.ToLower() != "success" &&
+                    (EF.Functions.Like(item.Result, "%fail%") || EF.Functions.Like(item.Result, "%error%") ||
+                     EF.Functions.Like(item.Result, "%defer%") || EF.Functions.Like(item.Action, "%fail%") ||
+                     EF.Functions.Like(item.Action, "%error%") || EF.Functions.Like(item.Action, "%defer%") ||
+                     item.Summary != null && (EF.Functions.Like(item.Summary, "%fail%") ||
+                         EF.Functions.Like(item.Summary, "%error%") || EF.Functions.Like(item.Summary, "%defer%"))));
+            }
 
             var auditCandidates = await auditQuery.OrderByDescending(x => x.Id)
                 // SQLite cannot translate DateTimeOffset comparisons. Scan a
@@ -41,10 +51,11 @@ public sealed class TroubleshootingReportBuilder(
                 .Take(failuresOnly ? Math.Max(limit, 10_000) : limit)
                 .ToListAsync(ct);
             var retainedAudit = failuresOnly
-                ? ApplyFailureAuditFilter(auditCandidates, DateTimeOffset.UtcNow).Take(limit)
+                ? ApplyFailureAuditFilter(auditCandidates, now, errorsSince, errorsThrough)
                 : auditCandidates;
             audit = retainedAudit
                 .OrderByDescending(x => x.Timestamp)
+                .Take(limit)
                 .ToArray();
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -77,7 +88,11 @@ public sealed class TroubleshootingReportBuilder(
                     x.Id, x.Name, x.Platform, x.AppVersion, x.DeviceModel, x.OsVersion, x.LastSeenAt,
                     x.LastIpAddress, x.FailedDownloads, x.CachedItems, x.TotalItems, x.PlaybackState,
                     x.PlaybackError, x.CacheInventoryJson, x.DownloadQueueJson, x.RecentErrorsJson,
-                    x.ConnectionDiagnosticsJson, x.DiagnosticsUpdatedAt))
+                    x.ConnectionDiagnosticsJson, x.DiagnosticsUpdatedAt)
+                {
+                    DiagnosticFreshness = TroubleshootingIssueBuilder.GetScreenDiagnosticFreshness(
+                        x.DiagnosticsUpdatedAt ?? x.LastSeenAt, now)
+                })
                 .ToArray();
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -178,12 +193,12 @@ public sealed class TroubleshootingReportBuilder(
             shortenerDiagnostics = new { state = "unavailable", error = error.GetType().Name };
         }
 
-        var runtime = log.GetRecent(limit, failuresOnly);
+        var runtime = log.GetRecent(limit, failuresOnly, errorsSince, errorsThrough);
         var issues = TroubleshootingIssueBuilder.Build(
-            runtime, audit, media, screens, diagnosticErrors);
+            runtime, audit, media, screens, diagnosticErrors, now);
 
         return new TroubleshootingReport(
-            DateTimeOffset.UtcNow,
+            now,
             runtime,
             audit,
             media,
@@ -195,7 +210,12 @@ public sealed class TroubleshootingReportBuilder(
                 2_000, TroubleshootingLog.FailureRetentionDays,
                 "routine events: last 4 MB plus the prior rotated file; runtime and audit failures: separate seven-day store"),
             diagnosticErrors,
-            issues);
+            issues)
+        {
+            ServerVersion = UpdateService.InstalledVersion(),
+            ErrorsSinceExclusive = errorsSince,
+            ErrorsThroughInclusive = errorsThrough
+        };
     }
 
     private static void RecordIssue(string component, Exception error, List<string> issues)
@@ -215,7 +235,8 @@ public sealed class TroubleshootingReportBuilder(
     }
 
     internal static IEnumerable<AuditEvent> ApplyFailureAuditFilter(
-        IEnumerable<AuditEvent> events, DateTimeOffset now)
+        IEnumerable<AuditEvent> events, DateTimeOffset now,
+        DateTimeOffset? errorsSince = null, DateTimeOffset? errorsThrough = null)
     {
         var cutoff = now.AddDays(-TroubleshootingLog.FailureRetentionDays);
         // Audit summaries are evidence, not status. A successful event can
@@ -225,7 +246,7 @@ public sealed class TroubleshootingReportBuilder(
         // memory. This also avoids treating a successful event whose summary
         // contains "Failures-only" as a failure.
         return events.Where(item => item.Timestamp >= cutoff &&
-            !string.Equals(item.Result, "success", StringComparison.OrdinalIgnoreCase) &&
+            TroubleshootingLog.IsWithinWindow(item.Timestamp, errorsSince, errorsThrough) &&
             TroubleshootingIssueBuilder.IsProblem(item));
     }
 }
@@ -243,13 +264,17 @@ public sealed record TroubleshootingReport(
     IReadOnlyList<string> DiagnosticErrors,
     IReadOnlyList<TroubleshootingIssue> Issues)
 {
+    public string? ServerVersion { get; init; }
+    public DateTimeOffset? ErrorsSinceExclusive { get; init; }
+    public DateTimeOffset? ErrorsThroughInclusive { get; init; }
+
     public int MediaAttentionCount => Media.Count(item =>
         TroubleshootingIssueBuilder.HasActionableMediaAttention(item));
 
     public int ScreenAttentionCount => Screens.Count(item =>
-        TroubleshootingIssueBuilder.HasFreshScreenDiagnostics(item, DateTimeOffset.UtcNow) &&
+        item.DiagnosticFreshness == "fresh" &&
         (item.FailedDownloads > 0 || !string.IsNullOrWhiteSpace(item.PlaybackError) ||
-         !string.Equals(item.RecentErrorsJson, "[]", StringComparison.Ordinal)));
+         (!string.IsNullOrWhiteSpace(item.RecentErrorsJson) && item.RecentErrorsJson != "[]")));
 }
 
 public sealed record TroubleshootingBackupDiagnostic(
@@ -300,7 +325,10 @@ public sealed record TroubleshootingScreenDiagnostic(
     string DownloadQueueJson,
     string RecentErrorsJson,
     string ConnectionDiagnosticsJson,
-    DateTimeOffset? DiagnosticsUpdatedAt);
+    DateTimeOffset? DiagnosticsUpdatedAt)
+{
+    public string? DiagnosticFreshness { get; init; }
+}
 
 public sealed record TroubleshootingRetentionDiagnostic(
     int RuntimeEntries,
@@ -337,7 +365,8 @@ public static class TroubleshootingIssueBuilder
         IReadOnlyList<AuditEvent> audit,
         IReadOnlyList<MediaDiagnosticSnapshot> media,
         IReadOnlyList<TroubleshootingScreenDiagnostic> screens,
-        IReadOnlyList<string> diagnosticErrors)
+        IReadOnlyList<string> diagnosticErrors,
+        DateTimeOffset? now = null)
     {
         var drafts = new List<Draft>();
         foreach (var entry in runtime.Where(item => item.IsFailure &&
@@ -379,7 +408,7 @@ public static class TroubleshootingIssueBuilder
         }
 
         foreach (var asset in media) AddMediaIssues(drafts, asset);
-        var generatedAt = DateTimeOffset.UtcNow;
+        var generatedAt = now ?? DateTimeOffset.UtcNow;
         foreach (var screen in screens) AddScreenIssues(drafts, screen, generatedAt);
 
         return drafts
@@ -521,15 +550,17 @@ public static class TroubleshootingIssueBuilder
         string.Equals(asset.SourceKind, "link", StringComparison.OrdinalIgnoreCase) ||
         IsYouTubeStreamingFallback(asset);
 
-    internal static bool HasFreshScreenDiagnostics(
-        TroubleshootingScreenDiagnostic screen, DateTimeOffset now) =>
-        (screen.DiagnosticsUpdatedAt ?? screen.LastSeenAt) is { } updatedAt &&
-        updatedAt >= now - TimeSpan.FromHours(48);
+    internal static string GetScreenDiagnosticFreshness(DateTimeOffset? updatedAt, DateTimeOffset now)
+    {
+        if (updatedAt is null) return "never-reported";
+        return updatedAt >= now.AddHours(-48) ? "fresh" : "stale";
+    }
 
     private static void AddScreenIssues(
         List<Draft> drafts, TroubleshootingScreenDiagnostic screen, DateTimeOffset now)
     {
-        if (!HasFreshScreenDiagnostics(screen, now)) return;
+        if (GetScreenDiagnosticFreshness(screen.DiagnosticsUpdatedAt ?? screen.LastSeenAt, now) != "fresh")
+            return;
         var label = $"{screen.Name} ({screen.Id})";
         if (screen.FailedDownloads > 0)
             Add(drafts, "LC.TV.DOWNLOADS.FAILED", "error", "TV", label,

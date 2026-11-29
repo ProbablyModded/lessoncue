@@ -162,6 +162,24 @@ public sealed class TroubleshootingReportTests
 
         var failure = Assert.Single(retained);
         Assert.Equal("recent failure", failure.Summary);
+        Assert.Empty(TroubleshootingReportBuilder.ApplyFailureAuditFilter(
+            candidates, now, errorsSince: failure.Timestamp, errorsThrough: now));
+        Assert.Empty(TroubleshootingReportBuilder.ApplyFailureAuditFilter(
+            candidates, now, errorsSince: now.AddHours(-2), errorsThrough: failure.Timestamp.AddTicks(-1)));
+        Assert.Single(TroubleshootingReportBuilder.ApplyFailureAuditFilter(
+            candidates, now, errorsSince: now.AddHours(-2), errorsThrough: failure.Timestamp));
+    }
+
+    [Theory]
+    [InlineData(null, "never-reported")]
+    [InlineData(1, "fresh")]
+    [InlineData(48, "fresh")]
+    [InlineData(49, "stale")]
+    public void ClassifiesScreenDiagnosticFreshness(int? hoursAgo, string expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(expected, TroubleshootingIssueBuilder.GetScreenDiagnosticFreshness(
+            hoursAgo is { } hours ? now.AddHours(-hours) : null, now));
     }
 
     [Fact]

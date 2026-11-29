@@ -120,6 +120,33 @@ public sealed class TroubleshootingLogTests
     }
 
     [Fact]
+    public void FailureWindowIsAppliedBeforeTheReportLimit()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"lessoncue-troubleshooting-window-{Guid.NewGuid():N}");
+        try
+        {
+            using var log = new TroubleshootingLog(root);
+            var logger = log.CreateLogger("LessonCue.Server.YouTubeImportService");
+            logger.LogError("Already delivered");
+            var since = Assert.Single(log.GetRecent(1, failuresOnly: true)).Timestamp;
+            logger.LogError("Import failed during this period");
+            var through = log.GetRecent(1, failuresOnly: true)[0].Timestamp;
+            logger.LogError("Save for the next email");
+            var next = log.GetRecent(1, failuresOnly: true)[0].Timestamp;
+
+            var report = log.GetRecent(1, failuresOnly: true, since: since, through: through);
+            Assert.Equal("Import failed during this period", Assert.Single(report).Message);
+            var nextReport = log.GetRecent(1, failuresOnly: true, since: through, through: next);
+            Assert.Equal("Save for the next email", Assert.Single(nextReport).Message);
+            Assert.Equal(3, log.GetRecent(10, failuresOnly: true).Count);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public void AssignsStableCodesAndDescriptionsToKnownRuntimeFailures()
     {
         var root = Path.Combine(Path.GetTempPath(), $"lessoncue-troubleshooting-code-{Guid.NewGuid():N}");

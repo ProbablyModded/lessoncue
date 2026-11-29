@@ -40,20 +40,33 @@ public sealed class TroubleshootingLog : ILoggerProvider
 
     public ILogger CreateLogger(string categoryName) => new TroubleshootingLogger(this, categoryName);
 
-    public IReadOnlyList<TroubleshootingLogEntry> GetRecent(int limit, bool failuresOnly = false)
+    public IReadOnlyList<TroubleshootingLogEntry> GetRecent(
+        int limit, bool failuresOnly = false, DateTimeOffset? since = null, DateTimeOffset? through = null)
     {
         var safeLimit = Math.Clamp(limit, 1, failuresOnly ? MaximumFailureEntries : MaximumEntries);
         if (failuresOnly)
         {
-            lock (fileLock) PruneFailuresNoLock(DateTimeOffset.UtcNow);
-            return failures
-                .Where(entry => !MediaStreamingDiagnostics.IsExpectedKestrelDisconnect(entry))
-                .OrderByDescending(entry => entry.Timestamp)
-                .Take(safeLimit)
-                .ToArray();
+            lock (fileLock)
+            {
+                PruneFailuresNoLock(DateTimeOffset.UtcNow);
+                return failures
+                    .Where(entry => IsWithinWindow(entry.Timestamp, since, through) &&
+                        !MediaStreamingDiagnostics.IsExpectedKestrelDisconnect(entry))
+                    .Reverse()
+                    .Take(safeLimit)
+                    .ToArray();
+            }
         }
-        return entries.Reverse().Take(safeLimit).ToArray();
+        return entries.Reverse()
+            .Where(entry => IsWithinWindow(entry.Timestamp, since, through))
+            .Take(safeLimit)
+            .ToArray();
     }
+
+    internal static bool IsWithinWindow(
+        DateTimeOffset timestamp, DateTimeOffset? since, DateTimeOffset? through) =>
+        (since is null || timestamp > since.Value) &&
+        (through is null || timestamp <= through.Value);
 
     public void Dispose() { }
 

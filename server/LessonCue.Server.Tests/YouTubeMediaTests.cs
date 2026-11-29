@@ -1,4 +1,8 @@
 using LessonCue.Server;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace LessonCue.Server.Tests;
@@ -144,6 +148,44 @@ public sealed class YouTubeMediaTests
     {
         Assert.False(YouTubeImportService.ShouldTryAlternateProfile(
             new InvalidOperationException("The URL is not a supported YouTube source.")));
+    }
+
+    [Fact]
+    public async Task RecoversFailedStreamingFallbacksOnSqlite()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var services = new ServiceCollection()
+            .AddDbContext<LessonCueDb>(options => options.UseSqlite(connection))
+            .BuildServiceProvider();
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<LessonCueDb>();
+        await db.Database.EnsureCreatedAsync(ct);
+        var asset = new MediaAsset
+        {
+            FileName = "YouTube video",
+            RelativePath = "",
+            SourceKind = "youtube-download",
+            SourceUrl = "https://youtu.be/dQw4w9WgXcQ",
+            ProcessingStatus = "failed",
+            ProcessingError = "Offline download failed",
+            YouTubeRecoveryVersion = YouTubeImportService.CurrentRecoveryVersion(),
+            YouTubeRecoveryAttempts = 3,
+            YouTubeRecoveryLastAttemptAt = DateTimeOffset.UtcNow
+        };
+        db.MediaAssets.Add(asset);
+        await db.SaveChangesAsync(ct);
+
+        using var importer = new YouTubeImportService(
+            services.GetRequiredService<IServiceScopeFactory>(), null!, null!, null!,
+            NullLogger<YouTubeImportService>.Instance);
+        await importer.RecoverStreamingFallbacksAsync(ct);
+
+        await db.Entry(asset).ReloadAsync(ct);
+        Assert.Equal("ready", asset.ProcessingStatus);
+        Assert.Equal("youtube", asset.LinkKind);
+        Assert.False(asset.OfflineEligible);
     }
 
     [Fact]

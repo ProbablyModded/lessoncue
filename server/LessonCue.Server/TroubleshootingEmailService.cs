@@ -142,13 +142,19 @@ public sealed class TroubleshootingEmailService(
                     now))
                 return Status(organization, providerConfigured, now);
 
-            var report = await reports.BuildAsync(db, failuresOnly: true, ct: ct);
+            DateTimeOffset? errorsSince = force ? null : organization.DailyTroubleshootingEmailLastSentAt ?? now.AddDays(-1);
+            var report = await reports.BuildAsync(
+                db, failuresOnly: true, ct: ct, errorsSince: errorsSince, errorsThrough: now);
             var localDate = TroubleshootingEmailSchedule.LocalDate(now, organization.TimeZone);
             var attachment = new EmailAttachment(
                 ReportAttachmentFileName(localDate),
                 TroubleshootingReportBuilder.ToJson(report));
             var safeName = System.Net.WebUtility.HtmlEncode(organization.Name);
-            var html = $"<p>Daily LessonCue troubleshooting report for <strong>{safeName}</strong>.</p>" +
+            var windowDescription = errorsSince is { } start
+                ? $"The report covers failures after {start.ToString("u", CultureInfo.InvariantCulture)} through {now.ToString("u", CultureInfo.InvariantCulture)}."
+                : "The report covers failures in the retained log.";
+            var html = $"<p>LessonCue {report.ServerVersion} troubleshooting report for <strong>{safeName}</strong>.</p>" +
+                       $"<p>{windowDescription} TV and media details reflect the latest available snapshots.</p>" +
                        "<ul>" +
                        $"<li>Runtime failure entries: {report.Runtime.Count}</li>" +
                        $"<li>Failed audit entries: {report.Audit.Count}</li>" +
@@ -175,7 +181,7 @@ public sealed class TroubleshootingEmailService(
                 Actor = "system",
                 Action = "troubleshooting.email.sent",
                 Object = organization.Id.ToString(),
-                Summary = $"Failures-only report delivered through {organization.EmailProvider}."
+                Summary = $"Troubleshooting report delivered through {organization.EmailProvider}."
             });
             await db.SaveChangesAsync(ct);
             return Status(organization, providerConfigured, now);
